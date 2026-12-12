@@ -668,6 +668,16 @@ void solo_char_load(void)
 }
 
 
+#ifndef TARGET_N64
+/* Use the held Start binding even while normal gameplay input is locked. */
+s32 portBondDeathStartHeld(void)
+{
+    return getPlayerCount() == 1 && g_CurrentPlayer != NULL
+        && g_CurrentPlayer->bonddead && joyGetButtons(PLAYER_1, START_BUTTON) != 0;
+}
+#endif
+
+
 /**
  * Address 0x7F07A4A0.
  */
@@ -1676,6 +1686,9 @@ void bondviewFrozenCameraTick(u16 buttons, u16 oldbuttons, struct coord3d *pos, 
             }
 
             if ((buttons & ~oldbuttons & (CONT_A | B_BUTTON | Z_TRIG | START_BUTTON))
+#ifndef TARGET_N64
+                && (get_is_ramrom_flag() != 0 || !portBondDeathStartHeld())
+#endif
                 && (g_CurrentPlayer->bonddead)
                 && (g_CurrentPlayer->redbloodfinished)
                 && (g_CurrentPlayer->deathanimfinished))
@@ -12833,6 +12846,9 @@ Gfx *maybe_mp_interface(Gfx *gdl)
 
     if (g_CurrentPlayer->bonddead != 0)
     {
+#ifndef TARGET_N64
+        static f32 soloBloodFields;
+#endif
         if (g_CurrentPlayer->deathanimfinished == 0)
         {
             doblood = 0;
@@ -12843,6 +12859,9 @@ Gfx *maybe_mp_interface(Gfx *gdl)
             }
             if (doblood)
             {
+#ifndef TARGET_N64
+                soloBloodFields = 0.0f;
+#endif
                 die_blood_image_routine(0);
                 if (getPlayerCount() == 1)
                 {
@@ -12876,6 +12895,23 @@ Gfx *maybe_mp_interface(Gfx *gdl)
                         doblood = 2;
                     }
 #ifndef TARGET_N64
+                    if (getPlayerCount() == 1 && get_is_ramrom_flag() == 0)
+                    {
+                        /* The death clock can advance several blood frames per
+                         * render. Decode the due frames and draw only the last. */
+                        s32 frames;
+
+                        soloBloodFields += g_GlobalTimerDelta;
+                        frames = (s32) (soloBloodFields * 0.5f);
+                        soloBloodFields -= 2.0f * frames;
+                        if (frames > 0 && portDeathBloodAdvance(frames))
+                        {
+                            g_CurrentPlayer->redbloodfinished = TRUE;
+                        }
+                        gdl = gameplayBloodOverlayDL(gdl);
+                        goto blood_frame_held;
+                    }
+
                     /* PORT: this runs once per rendered frame, so the death blood
                      * animation sped up with the frame rate. portBloodFrameDue
                      * (blood_animation.c) paces it at 30fps of real time, and
