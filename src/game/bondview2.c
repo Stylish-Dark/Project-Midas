@@ -3756,16 +3756,24 @@ bool bondViewIsPauseTransitioning(void) {
 
 
 #ifndef TARGET_N64
-/* The watch's open and close rate. Port Options' Fast Pause uses 1.7, the cap that
- * trigger_solo_watch_menu grows watch_transition_time to on each open. */
+/* The faster rate is a fallback when a scripted hand lock delays opening. */
 #define WATCH_RATE_LEVEL_LOAD 0.9090909f   /* bondview_r.c, at every level load */
 #define WATCH_RATE_CAP        1.7f
+static s32 sPortWatchOpenedInstantly;
+
 static s32 bondviewFastPause(void)
 {
     extern s32 portFastPause(void);   /* video.c */
+    extern s32 g_ramromRecordFlag;
 
-    return portFastPause();
+    return g_ramromRecordFlag == 0 && portFastPause();
 }
+
+s32 portWatchUsesInstantClose(void)
+{
+    return sPortWatchOpenedInstantly || bondviewFastPause();
+}
+
 static f32 bondviewWatchRate(void)
 {
     return bondviewFastPause() ? WATCH_RATE_CAP : watch_transition_time;
@@ -4451,15 +4459,13 @@ static void portPauseBoxTick(void)
         p = opening ? (1.0f - powf(1.0f - e, 1.0f / PORT_PAUSEBOX_K)) : powf(e, 1.0f / PORT_PAUSEBOX_K);
         was_opening = opening;
     }
-    /* Fast Pause: keep pace with the faster arm and tilt. The 95 and 60 tick spans
-     * below were measured at the level-load rate; the ratio is against that, not
-     * the still-growing watch_transition_time, so the box runs the same on every
-     * pause of a level (the watch itself holds at the cap). */
+    /* Keep the box in step if a hand lock forces an animated opening. */
     if (bondviewFastPause())
     {
         dt *= WATCH_RATE_CAP / WATCH_RATE_LEVEL_LOAD;
     }
     if (getPlayerCount() != 1)       { p = 0.0f; }
+    else if (st == WATCH_ANIMATION_0x5 && bondviewFastPause()) { p = 1.0f; }
     else if (st >= 1 && st <= 4)     { p += dt / 95.0f; }   /* press -> menu loaded */
     else if (st == 5 || st >= 9)     { p += 0.1f; }         /* open: settle to 1 (g_GlobalTimerDelta is 0 while the menu is up) */
     else if (st == 6)                { /* hold through the zoom-out from the face */ }
@@ -4515,6 +4521,10 @@ void bondviewWatchAnimationTick(void)
     f32 sp28;
     f32 sp24;
     f32 sp20;
+#ifndef TARGET_N64
+    const s32 justOpened = g_CurrentPlayer->watch_animation_state == WATCH_ANIMATION_0x5
+        && g_CurrentPlayer->watch_pause_time == 0;
+#endif
 
     if (g_CurrentPlayer->watch_animation_state)
     {
@@ -4897,7 +4907,13 @@ void bondviewWatchAnimationTick(void)
     if (g_CurrentPlayer->watch_animation_state == WATCH_ANIMATION_0x5)
     {
         lvlSetControlsLockedFlag(TRUE);
-        sub_GAME_7F0A6A80();
+#ifndef TARGET_N64
+        /* The opening Start edge must not close the watch on the same tick. */
+        if (!justOpened)
+#endif
+        {
+            sub_GAME_7F0A6A80();
+        }
     }
     else if (g_CurrentPlayer->watch_animation_state == WATCH_ANIMATION_0xc)
     {
@@ -4919,6 +4935,102 @@ void set_open_close_solo_watch_menu_to1(void)
 }
 
 
+#ifndef TARGET_N64
+static s32 portCanOpenWatchImmediately(void)
+{
+    return bondviewFastPause()
+        && !g_CurrentPlayer->lock_hand_model[GUNLEFT]
+        && !g_CurrentPlayer->lock_hand_model[GUNRIGHT];
+}
+
+static void portOpenWatchImmediately(void)
+{
+    const ITEM_IDS right = getCurrentPlayerWeaponId(GUNRIGHT);
+
+    portGunEquipWatchModel(GUNLEFT, ITEM_SUIT_LF_HAND);
+    if (right == ITEM_TRIGGER || right == ITEM_WATCHLASER)
+    {
+        portGunEquipWatchModel(GUNRIGHT, ITEM_UNARMED);
+    }
+    sub_GAME_7F07E7CC();
+    g_CurrentPlayer->pause_animation_counter = 20.0f;
+    g_CurrentPlayer->pause_watch_related_adjust = 20.0f;
+    g_CurrentPlayer->step_in_view_watch_animation = 3;
+    modelSetAnimFrame2((Model *)&g_CurrentPlayer->something_with_watch_object_instance, 20.0f, 0.0f);
+
+    bondviewSetupPauseTransition(TRUE);
+    g_CurrentPlayer->pause_saved_verta = g_CurrentPlayer->pause_starting_angle;
+    g_CurrentPlayer->vv_verta = g_CurrentPlayer->pause_target_verta;
+    g_CurrentPlayer->pause_state = 3;
+
+    bondviewZoomToWatchOnOpen();
+    g_CurrentPlayer->zoomintime = g_CurrentPlayer->zoomintimemax;
+    bondviewUpdateWatchZoomIn();
+
+    gunSetSightVisible(GUNAMMOREASON_DAMAGE, FALSE);
+    gunSetGunAmmoVisible(GUNSIGHTREASON_NOCONTROL, FALSE);
+    hudmsgsSetOff(PLAYERFLAG_LOCKCONTROLS);
+    bondviewSetUpperTextDisplayFlag(PLAYERFLAG_LOCKCONTROLS);
+    countdownTimerSetVisible(4, 0);
+    sndPlaySfx(g_musicSfxBufferPtr, WATCH_ON_SFX, NULL);
+
+    g_CurrentPlayer->watch_animation_state = WATCH_ANIMATION_0x5;
+    g_CurrentPlayer->watch_pause_time = 0;
+    g_CurrentPlayer->timer_1C4 = 0;
+    g_CurrentPlayer->pausing_flag = TRUE;
+    g_CurrentPlayer->field_21C = 1;
+    sPortWatchOpenedInstantly = TRUE;
+    lvlSetControlsLockedFlag(TRUE);
+}
+
+static void portCloseWatchImmediately(void)
+{
+    extern void portWatchResetPage(void);
+
+    portGunRestoreWatchModel(GUNLEFT);
+    portGunRestoreWatchModel(GUNRIGHT);
+    portWatchResetPage();
+    /* The animated exit normally restores these in draw_watch_current_page.
+     * An instant exit skips that draw, so restore the world render flag here. */
+    sub_GAME_7F0BD8FC(TRUE);
+    set_BONDdata_outside_watch_menu_flag(TRUE);
+#ifdef GE_VIDEO
+    {
+        extern void portWatchMouseReset(void);
+        portWatchMouseReset();
+    }
+#endif
+
+    g_CurrentPlayer->vv_verta = g_CurrentPlayer->pause_starting_angle;
+    g_CurrentPlayer->speedverta = 0.0f;
+    g_CurrentPlayer->pause_state = 0;
+    g_CurrentPlayer->pause_transition_time = 0.0f;
+    g_CurrentPlayer->pause_transition_duration = 0.0f;
+    g_CurrentPlayer->step_in_view_watch_animation = 0;
+    g_CurrentPlayer->pause_animation_counter = 0.0f;
+    g_CurrentPlayer->pause_watch_related_adjust = 0.0f;
+    bondviewZoomFromWatchOnExit();
+    g_CurrentPlayer->zoomintime = g_CurrentPlayer->zoomintimemax;
+    bondviewUpdateWatchZoomIn();
+
+    gunSetSightVisible(GUNAMMOREASON_DAMAGE, TRUE);
+    gunSetGunAmmoVisible(GUNSIGHTREASON_NOCONTROL, TRUE);
+    hudmsgsSetOn(PLAYERFLAG_LOCKCONTROLS);
+    bondviewClearUpperTextDisplayFlag(PLAYERFLAG_LOCKCONTROLS);
+    countdownTimerSetVisible(4, 1);
+    sndPlaySfx(g_musicSfxBufferPtr, WATCH_OFF_SFX, NULL);
+
+    g_CurrentPlayer->watch_animation_state = WATCH_ANIMATION_0x0;
+    g_CurrentPlayer->pausing_flag = FALSE;
+    g_CurrentPlayer->field_21C = 1;
+    g_portPauseBoxRaw = 0.0f;
+    g_portPauseBoxEased = 0.0f;
+    sPortWatchOpenedInstantly = FALSE;
+    lvlSetControlsLockedFlag(FALSE);
+}
+#endif
+
+
 /**
  * US address 7F07F874.
  * EU address 7F07F918.
@@ -4935,6 +5047,10 @@ void trigger_solo_watch_menu(s32 arg0)
     {
         if (arg0 == 0)
         {
+#ifndef TARGET_N64
+            sPortWatchOpenedInstantly = FALSE;
+            portGunBeginWatch();
+#endif
             watch_transition_time *= 1.1f;
             if (watch_transition_time > 1.7f)
             {
@@ -5005,8 +5121,24 @@ void trigger_solo_watch_menu(s32 arg0)
             /**
              * End watch static section.
             */
+#ifndef TARGET_N64
+            if (portCanOpenWatchImmediately())
+            {
+                portOpenWatchImmediately();
+            }
+#endif
         }
     }
+#ifndef TARGET_N64
+    else if (arg0 == 0 && portCanOpenWatchImmediately()
+        && (g_CurrentPlayer->watch_animation_state == WATCH_ANIMATION_0x6
+         || g_CurrentPlayer->watch_animation_state == WATCH_ANIMATION_0x7
+         || g_CurrentPlayer->watch_animation_state == WATCH_ANIMATION_0x8))
+    {
+        sub_GAME_7F0A69A8();
+        portOpenWatchImmediately();
+    }
+#endif
     else if (g_CurrentPlayer->watch_animation_state == WATCH_ANIMATION_0x1)
     {
         g_CurrentPlayer->watch_animation_state = WATCH_ANIMATION_0x9;
@@ -5035,10 +5167,17 @@ void trigger_solo_watch_menu(s32 arg0)
     {
         deleteCurrentSelectedFolder();
         sub_GAME_7F0C1340();
-        g_CurrentPlayer->watch_animation_state = WATCH_ANIMATION_0xc;
         g_CurrentPlayer->watch_pause_time = 0;
         g_CurrentPlayer->timer_1C4 = 0;
         g_CurrentPlayer->open_close_solo_watch_menu = FALSE;
+#ifndef TARGET_N64
+        if (portWatchUsesInstantClose())
+        {
+            portCloseWatchImmediately();
+            return;
+        }
+#endif
+        g_CurrentPlayer->watch_animation_state = WATCH_ANIMATION_0xc;
     }
     else if (g_CurrentPlayer->watch_animation_state == WATCH_ANIMATION_0xc)
     {
@@ -5103,6 +5242,55 @@ void trigger_solo_watch_menu(s32 arg0)
         g_CurrentPlayer->watch_animation_state = WATCH_ANIMATION_0x0;
     }
 }
+
+#ifndef TARGET_N64
+/* Apply both transitions before lvlTick samples the controls lock and
+ * before the player update builds the viewport for this frame. */
+void portBondFastPauseBeforeTick(void)
+{
+    extern s32 portEscPressed(void);
+    extern s32 portReturnStartThisTick(void);
+    extern s32 portJoyPortWatchObjectivesPressed(s32 pad);
+    extern void portWatchRequestPage(s32 page);
+    s32 objectives;
+    s32 escape;
+
+    if (getPlayerCount() != 1 || g_CurrentPlayer == NULL)
+    {
+        return;
+    }
+
+    if (g_CurrentPlayer->watch_animation_state == WATCH_ANIMATION_0x5
+        && g_CurrentPlayer->open_close_solo_watch_menu && portWatchUsesInstantClose())
+    {
+        trigger_solo_watch_menu(0);
+        return;
+    }
+
+    if (g_CurrentPlayer->bonddead
+        || g_CurrentPlayer->watch_animation_state != WATCH_ANIMATION_0x0
+        || (g_CameraMode != CAMERAMODE_NONE
+            && (g_CameraMode != CAMERAMODE_FP || !is_timer_active))
+        || lvlGetControlsLockedFlag() || g_bondviewForceDisarm > 0
+        || !portCanOpenWatchImmediately())
+    {
+        return;
+    }
+
+    objectives = portJoyPortWatchObjectivesPressed(PLAYER_1);
+    escape = portEscPressed();
+    if (objectives || escape
+        || (joyGetButtonsPressedThisFrame(PLAYER_1, START_BUTTON) && !portReturnStartThisTick()))
+    {
+        if (objectives)
+        {
+            portWatchRequestPage(WATCH_INDEX_MISSION_BRIEFING);
+        }
+        trigger_solo_watch_menu(0);
+    }
+}
+#endif
+
 
 /**
  * US address 7F07FCC4.
@@ -6709,7 +6897,11 @@ void bondviewProcessInput(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
             )
             ||
             (g_CurrentPlayer->watch_animation_state == WATCH_ANIMATION_0x5
-                && g_CurrentPlayer->open_close_solo_watch_menu)
+                && g_CurrentPlayer->open_close_solo_watch_menu
+#ifndef TARGET_N64
+                && !portWatchUsesInstantClose() /* applied before the next level tick */
+#endif
+            )
         )
         && (getPlayerCount() == 1))
     {
